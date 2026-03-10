@@ -26,9 +26,11 @@ use saluki_components::{
         TraceObfuscationConfiguration, TraceSamplerConfiguration,
     },
 };
+#[cfg(target_os = "linux")]
+use saluki_components::sources::FuseLogConfiguration;
 use saluki_config::{ConfigurationLoader, GenericConfiguration};
 use saluki_core::topology::TopologyBlueprint;
-use saluki_env::EnvironmentProvider as _;
+use saluki_env::{EnvironmentProvider as _, HostProvider as _};
 use saluki_error::{generic_error, ErrorContext as _, GenericError};
 use saluki_health::HealthRegistry;
 use tokio::{select, time::interval};
@@ -279,6 +281,11 @@ async fn create_topology(
         add_otlp_pipeline_to_blueprint(&mut blueprint, config, dp_config, env_provider)?;
     }
 
+    #[cfg(target_os = "linux")]
+    if dp_config.fuse_log().enabled() {
+        add_fuse_log_pipeline_to_blueprint(&mut blueprint, config, env_provider).await?;
+    }
+
     Ok(blueprint)
 }
 
@@ -497,6 +504,39 @@ fn add_otlp_pipeline_to_blueprint(
             .connect_component("dd_logs_encode", ["otlp_in.logs"])?
             .connect_component("traces_enrich", ["otlp_in.traces"])?;
     }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+async fn add_fuse_log_pipeline_to_blueprint(
+    blueprint: &mut TopologyBlueprint, config: &GenericConfiguration, env_provider: &ADPEnvironmentProvider,
+) -> Result<(), GenericError> {
+    // Wire the FUSE log source into the baseline logs pipeline:
+    //
+    //   ┌─────────────────────┐
+    //   │   FuseLog (source)  │
+    //   └────────┬────────────┘
+    //            │ logs
+    //            ▼
+    //   ┌─────────────────────┐
+    //   │  dd_logs_encode     │  (already created by add_baseline_logs_pipeline_to_blueprint)
+    //   └────────┬────────────┘
+    //            ▼
+    //        dd_out
+    let hostname = env_provider
+        .host()
+        .get_hostname()
+        .await
+        .error_context("Failed to resolve hostname for FUSE log source.")?;
+
+    let fuse_log_config = FuseLogConfiguration::from_configuration(config)
+        .error_context("Failed to configure FUSE log source.")?
+        .with_hostname(hostname);
+
+    blueprint
+        .add_source("fuse_log_in", fuse_log_config)?
+        .connect_component("dd_logs_encode", ["fuse_log_in"])?;
+
     Ok(())
 }
 

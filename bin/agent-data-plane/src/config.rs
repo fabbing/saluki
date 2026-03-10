@@ -15,6 +15,7 @@ pub struct DataPlaneConfiguration {
     telemetry_listen_addr: ListenAddress,
     dogstatsd: DataPlaneDogStatsDConfiguration,
     otlp: DataPlaneOtlpConfiguration,
+    fuse_log: DataPlaneFuseLogConfiguration,
 }
 
 impl DataPlaneConfiguration {
@@ -52,6 +53,7 @@ impl DataPlaneConfiguration {
                 .unwrap_or_else(|| ListenAddress::any_tcp(5102)),
             dogstatsd: DataPlaneDogStatsDConfiguration::from_configuration(config)?,
             otlp: DataPlaneOtlpConfiguration::from_configuration(config)?,
+            fuse_log: DataPlaneFuseLogConfiguration::from_configuration(config)?,
         })
     }
 
@@ -109,9 +111,14 @@ impl DataPlaneConfiguration {
         &self.otlp
     }
 
+    /// Returns a reference to the FUSE log-specific data plane configuration.
+    pub const fn fuse_log(&self) -> &DataPlaneFuseLogConfiguration {
+        &self.fuse_log
+    }
+
     /// Returns `true` if any data pipelines are enabled.
     pub const fn data_pipelines_enabled(&self) -> bool {
-        self.dogstatsd().enabled() || self.otlp().enabled()
+        self.dogstatsd().enabled() || self.otlp().enabled() || self.fuse_log().enabled()
     }
 
     /// Returns `true` if the metrics pipeline is required.
@@ -128,11 +135,12 @@ impl DataPlaneConfiguration {
     /// Returns `true` if the logs pipeline is required.
     ///
     /// This indicates that the "baseline" logs pipeline (encoding, forwarding) is required by higher-level data
-    /// pipelines, such as OTLP.
+    /// pipelines, such as OTLP or the FUSE log source.
     pub const fn logs_pipeline_required(&self) -> bool {
         // We consider the logs pipeline to be enabled if:
         // - OTLP is enabled and not in proxy mode
-        self.otlp().enabled() && !self.otlp().proxy().enabled()
+        // - The FUSE log source is enabled
+        (self.otlp().enabled() && !self.otlp().proxy().enabled()) || self.fuse_log().enabled()
     }
 
     /// Returns `true` if the traces pipeline is required.
@@ -281,5 +289,29 @@ impl DataPlaneOtlpProxyConfiguration {
     /// Returns `true` if the OTLP logs should be proxied to the Core Agent.
     pub const fn proxy_logs(&self) -> bool {
         self.proxy_logs
+    }
+}
+
+/// FUSE log source configuration.
+#[derive(Clone, Debug)]
+pub struct DataPlaneFuseLogConfiguration {
+    /// Whether the FUSE log source is enabled.
+    ///
+    /// When disabled, the FUSE filesystem will not be mounted.
+    ///
+    /// Defaults to `false`.
+    enabled: bool,
+}
+
+impl DataPlaneFuseLogConfiguration {
+    fn from_configuration(config: &GenericConfiguration) -> Result<Self, GenericError> {
+        Ok(Self {
+            enabled: config.try_get_typed("data_plane.fuse_log.enabled")?.unwrap_or(false),
+        })
+    }
+
+    /// Returns `true` if the FUSE log source is enabled.
+    pub const fn enabled(&self) -> bool {
+        self.enabled
     }
 }

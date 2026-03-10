@@ -9,7 +9,7 @@ repository = { workspace = true }
 workspace = true
 
 [features]
-default = []
+default = ["saluki-components/fuse-log"]
 fips = ["saluki-app/tls-fips"]
 
 [dependencies]
@@ -55,6 +55,7 @@ tracing = { workspace = true }
 uuid = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+saluki-components = { workspace = true, features = ["fuse-log"] }
 tikv-jemallocator = { workspace = true, features = [
   "background_threads",
   "unprefixed_malloc_on_supported_platforms",
