@@ -1,12 +1,14 @@
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     ffi::{OsStr, OsString},
     num::NonZeroU32,
     path::PathBuf,
+    pin::Pin,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc,
     },
+    task::{Context, Poll},
     time::{Duration, SystemTime},
 };
 
@@ -15,7 +17,7 @@ use fuse3::{
     raw::{prelude::*, Request},
     FileType, MountOptions,
 };
-use futures::stream;
+use futures::{stream, Stream};
 use memory_accounting::{MemoryBounds, MemoryBoundsBuilder};
 use saluki_config::GenericConfiguration;
 use saluki_core::{
@@ -26,8 +28,8 @@ use saluki_core::{
 use saluki_error::{generic_error, GenericError};
 use serde::Deserialize;
 use stringtheory::MetaString;
-use tokio::sync::RwLock;
-use tracing::{debug, error, trace};
+use tokio::sync::{OwnedRwLockReadGuard, RwLock};
+use tracing::{debug, error, trace, warn};
 
 // ── Constants ────────────────────────────────────────────────────────────────
 
@@ -37,6 +39,11 @@ const ROOT_INODE: u64 = 1;
 /// for a dynamic, write-only filesystem — short enough to pick up new inodes
 /// quickly, long enough to avoid hammering the daemon with getattr calls.
 const ATTR_TTL: Duration = Duration::from_secs(1);
+
+/// Maximum per-handle line buffer size. If a writer never emits `\n` and keeps
+/// appending, we force-flush the accumulated bytes as an oversized log event
+/// rather than buffering indefinitely.
+const MAX_LINE_BUFFER: usize = 1024 * 1024; // 1 MiB
 
 // ── Configuration ────────────────────────────────────────────────────────────
 
@@ -104,6 +111,7 @@ impl SourceBuilder for FuseLogConfiguration {
 impl MemoryBounds for FuseLogConfiguration {
     fn specify_bounds(&self, builder: &mut MemoryBoundsBuilder) {
         builder.minimum().with_single_value::<FuseLogSource>("component struct");
+        // TODO: _fab_ file handle buffers?
     }
 }
 
@@ -129,6 +137,7 @@ impl Source for FuseLogSource {
 
         let mut mount_options = MountOptions::default();
         mount_options.allow_other(true); // let all users (not just root) write logs
+        // TODO: _fab_ allow nonempty to overlay?
 
         debug!(mount_path = ?self.mount_path, "Mounting FUSE log filesystem.");
 
@@ -163,22 +172,29 @@ impl Source for FuseLogSource {
 
 /// One entry in the inode table. Directories own their children directly so
 /// that `lookup` and `readdir` are O(1) without a separate reverse index.
+///
+/// Every non-root variant stores `parent_inode` so that `..` entries in
+/// `readdir`/`readdirplus` point to the correct inode rather than always
+/// pointing at the root.
 enum InodeData {
     Root {
-        children: HashMap<OsString, u64>,
+        children: BTreeMap<OsString, u64>,
     },
     ServiceDir {
+        parent_inode: u64,
         service: Arc<str>,
-        children: HashMap<OsString, u64>,
+        children: BTreeMap<OsString, u64>,
     },
     SourceDir {
+        parent_inode: u64,
         service: Arc<str>,
         source: Arc<str>,
-        children: HashMap<OsString, u64>,
+        children: BTreeMap<OsString, u64>,
     },
     /// A log file. Any path component deeper than two levels is treated as a
     /// log file regardless of extension.
     LogFile {
+        parent_inode: u64,
         service: Arc<str>,
         source: Arc<str>,
     },
@@ -230,7 +246,7 @@ impl InodeData {
         }
     }
 
-    fn children(&self) -> Option<&HashMap<OsString, u64>> {
+    fn children(&self) -> Option<&BTreeMap<OsString, u64>> {
         match self {
             InodeData::Root { children } => Some(children),
             InodeData::ServiceDir { children, .. } => Some(children),
@@ -239,12 +255,22 @@ impl InodeData {
         }
     }
 
-    fn children_mut(&mut self) -> Option<&mut HashMap<OsString, u64>> {
+    fn children_mut(&mut self) -> Option<&mut BTreeMap<OsString, u64>> {
         match self {
             InodeData::Root { children } => Some(children),
             InodeData::ServiceDir { children, .. } => Some(children),
             InodeData::SourceDir { children, .. } => Some(children),
             InodeData::LogFile { .. } => None,
+        }
+    }
+
+    /// Inode of the parent directory. Root is its own parent.
+    fn parent_inode(&self) -> u64 {
+        match self {
+            InodeData::Root { .. } => ROOT_INODE,
+            InodeData::ServiceDir { parent_inode, .. }
+            | InodeData::SourceDir { parent_inode, .. }
+            | InodeData::LogFile { parent_inode, .. } => *parent_inode,
         }
     }
 }
@@ -277,7 +303,10 @@ impl OpenHandle {
 struct LogFuseFs {
     hostname: String,
     context: SourceContext,
-    inodes: RwLock<HashMap<u64, InodeData>>,
+    // Two-level locking: the outer HashMap is locked briefly (to clone an Arc),
+    // then released. Per-inode locks are then acquired independently. No method
+    // ever holds both locks simultaneously, so deadlock is impossible.
+    inodes: RwLock<HashMap<u64, Arc<RwLock<InodeData>>>>,
     handles: RwLock<HashMap<u64, OpenHandle>>,
     inode_seq: AtomicU64,
     handle_seq: AtomicU64,
@@ -286,7 +315,7 @@ struct LogFuseFs {
 impl LogFuseFs {
     fn new(context: SourceContext, hostname: String) -> Self {
         let mut root_map = HashMap::new();
-        root_map.insert(ROOT_INODE, InodeData::Root { children: HashMap::new() });
+        root_map.insert(ROOT_INODE, Arc::new(RwLock::new(InodeData::Root { children: BTreeMap::new() })));
         Self {
             hostname,
             context,
@@ -303,6 +332,12 @@ impl LogFuseFs {
 
     fn next_fh(&self) -> u64 {
         self.handle_seq.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Clones the `Arc<RwLock<InodeData>>` for `ino` from the outer table.
+    /// The outer read lock is held only for this lookup and released before returning.
+    async fn get_inode(&self, ino: u64) -> fuse3::Result<Arc<RwLock<InodeData>>> {
+        self.inodes.read().await.get(&ino).cloned().ok_or(libc::ENOENT.into())
     }
 
     /// Emit a single log line as a saluki `Log` event through the pipeline.
@@ -361,6 +396,145 @@ impl LogFuseFs {
     }
 }
 
+// ── Helpers ───────────────────────────────────────────────────────────────────
+
+/// Build a `FileAttr` from just `(ino, kind)`. Used in `readdirplus` so that
+/// `SystemTime::now()` is called at the moment fuse3 serialises each entry
+/// rather than upfront for all entries.
+fn make_file_attr(ino: u64, kind: FileType) -> FileAttr {
+    let now = SystemTime::now();
+    FileAttr {
+        ino,
+        size: 0,
+        blocks: 0,
+        atime: now.into(),
+        mtime: now.into(),
+        ctime: now.into(),
+        kind,
+        perm: match kind {
+            FileType::Directory => 0o755,
+            _ => 0o222,
+        },
+        nlink: match kind {
+            FileType::Directory => 2,
+            _ => 1,
+        },
+        uid: 0,
+        gid: 0,
+        rdev: 0,
+        blksize: 512,
+    }
+}
+
+// ── ReaddirPlusStream ─────────────────────────────────────────────────────────
+//
+// A `Stream` that yields `DirectoryEntryPlus` entries for a single directory.
+//
+// Design: holds an `OwnedRwLockReadGuard` on the specific directory `InodeData`
+// being listed. The outer inode table is NOT held — only the one inode is locked,
+// allowing concurrent writes to other inodes (new files, new service dirs, etc.).
+//
+// Child `FileType` is derived from the parent's enum variant: our tree has fixed
+// depth (Root → ServiceDir → SourceDir → LogFile), so children of a directory
+// variant are always the next variant, and their file type is always determined.
+// No child lookup is needed.
+//
+// `poll_next` calls `.nth(child_idx)` on the BTreeMap iterator — O(n) per entry,
+// O(n²) total, but n is at most a handful of services/sources, so this is fine.
+//
+// No lifetime parameter: the guard owns its `Arc<RwLock<InodeData>>` internally.
+struct ReaddirPlusStream {
+    guard: OwnedRwLockReadGuard<InodeData>,
+    inode_no: u64, // inode number of the directory being listed (for the "." entry)
+    offset: u64,   // resume point: skip entries whose FUSE offset ≤ this value
+    pos: usize,    // virtual position: 0 = ".", 1 = "..", 2+ = children[pos-2]
+}
+
+impl Stream for ReaddirPlusStream {
+    type Item = fuse3::Result<DirectoryEntryPlus>;
+
+    fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+
+        // Virtual entry 0: "." (FUSE offset 1).
+        if this.pos == 0 {
+            this.pos = 1;
+            if this.offset == 0 {
+                return Poll::Ready(Some(Ok(DirectoryEntryPlus {
+                    inode: this.inode_no,
+                    generation: 0,
+                    offset: 1,
+                    kind: FileType::Directory,
+                    name: OsString::from("."),
+                    attr: make_file_attr(this.inode_no, FileType::Directory),
+                    entry_ttl: ATTR_TTL,
+                    attr_ttl: ATTR_TTL,
+                })));
+            }
+        }
+
+        // Virtual entry 1: ".." (FUSE offset 2).
+        if this.pos == 1 {
+            this.pos = 2;
+            if this.offset <= 1 {
+                let parent_inode = this.guard.parent_inode();
+                return Poll::Ready(Some(Ok(DirectoryEntryPlus {
+                    inode: parent_inode,
+                    generation: 0,
+                    offset: 2,
+                    kind: FileType::Directory,
+                    name: OsString::from(".."),
+                    attr: make_file_attr(parent_inode, FileType::Directory),
+                    entry_ttl: ATTR_TTL,
+                    attr_ttl: ATTR_TTL,
+                })));
+            }
+        }
+
+        // Virtual entries 2+: children (FUSE offsets 3, 4, ...).
+        //
+        // Child FileType is determined by the parent variant — no outer table
+        // access needed. BTreeMap::iter().nth(child_idx) gives the n-th entry
+        // in stable sorted order.
+        let child_kind = match &*this.guard {
+            InodeData::Root { .. } | InodeData::ServiceDir { .. } => FileType::Directory,
+            InodeData::SourceDir { .. } => FileType::RegularFile,
+            InodeData::LogFile { .. } => return Poll::Ready(None), // files have no children
+        };
+
+        loop {
+            let child_idx = this.pos - 2;
+            let entry_offset = (child_idx as i64) + 3;
+            this.pos += 1;
+
+            // Walk the BTreeMap to the n-th child. The borrow ends after this block.
+            let entry = this.guard
+                .children()
+                .and_then(|c| c.iter().nth(child_idx))
+                .map(|(name, &child_ino)| (name.clone(), child_ino));
+
+            let Some((name, child_ino)) = entry else {
+                return Poll::Ready(None); // exhausted all children
+            };
+
+            if (entry_offset as u64) <= this.offset {
+                continue; // already seen by the kernel in a previous call
+            }
+
+            return Poll::Ready(Some(Ok(DirectoryEntryPlus {
+                inode: child_ino,
+                generation: 0,
+                offset: entry_offset,
+                kind: child_kind,
+                name,
+                attr: make_file_attr(child_ino, child_kind),
+                entry_ttl: ATTR_TTL,
+                attr_ttl: ATTR_TTL,
+            })));
+        }
+    }
+}
+
 // ── fuse3::Filesystem implementation ─────────────────────────────────────────
 
 impl Filesystem for LogFuseFs {
@@ -377,11 +551,12 @@ impl Filesystem for LogFuseFs {
         debug!("FUSE filesystem destroyed by kernel.");
     }
 
-    // ── DirEntryPlusStream (readdirplus, not implemented) ────────────────────
+    // ── DirEntryPlusStream ───────────────────────────────────────────────────
     //
-    // fuse3 requires this associated type even if readdirplus is not used.
+    // Modern kernels negotiate FUSE_DO_READDIRPLUS at init time and then use
+    // readdirplus exclusively (no fallback to readdir). We must implement it.
     type DirEntryPlusStream<'a>
-        = stream::Empty<fuse3::Result<DirectoryEntryPlus>>
+        = ReaddirPlusStream
     where
         Self: 'a;
 
@@ -393,50 +568,53 @@ impl Filesystem for LogFuseFs {
     // Our strategy: if the name already exists in the parent's children map,
     // return it. Otherwise, create a new inode on-the-fly — any path is valid
     // by definition, so we never return ENOENT.
+    //
+    // Lock sequence (never nested, so deadlock-free):
+    //   1. outer read  → clone parent Arc → release
+    //   2. parent read → check child / read parent fields → release
+    //   3. outer write → insert new inode → release
+    //   4. parent write → register child → release
+    //
+    // TOCTOU: two concurrent lookups for the same name could both create a new
+    // inode. The second write to the parent's children overwrites the first,
+    // leaving an orphaned inode in the outer table (a minor memory leak). This
+    // is benign for our append-only, low-contention filesystem.
     async fn lookup(&self, _req: Request, parent: u64, name: &OsStr) -> fuse3::Result<ReplyEntry> {
-        let mut inodes = self.inodes.write().await;
+        let parent_arc = self.get_inode(parent).await?;
 
-        // Check if the child already exists.
-        if let Some(child_ino) = inodes.get(&parent).and_then(|p| p.children()).and_then(|c| c.get(name)).copied() {
+        // Check if child already exists.
+        let child_ino = parent_arc.read().await.children().and_then(|c| c.get(name)).copied();
+        if let Some(child_ino) = child_ino {
             trace!(parent, name = ?name, inode = child_ino, "lookup: cache hit.");
-            let attr = inodes[&child_ino].file_attr(child_ino);
-            return Ok(ReplyEntry {
-                ttl: ATTR_TTL,
-                attr,
-                generation: 0,
-            });
+            let child_data = self.get_inode(child_ino).await?.read_owned().await;
+            return Ok(ReplyEntry { ttl: ATTR_TTL, attr: child_data.file_attr(child_ino), generation: 0 });
         }
 
-        // Determine what kind of inode to create based on the depth of the parent.
-        let new_inode_data = match inodes.get(&parent) {
-            Some(InodeData::Root { .. }) => {
-                let service: Arc<str> = name.to_string_lossy().into_owned().into();
-                debug!(parent, name = ?name, service = %service, "lookup: creating service directory.");
-                InodeData::ServiceDir {
-                    service,
-                    children: HashMap::new(),
+        // Build new InodeData from parent type.
+        let new_inode_data = {
+            let parent_data = parent_arc.read().await;
+            match &*parent_data {
+                InodeData::Root { .. } => {
+                    let service: Arc<str> = name.to_string_lossy().into_owned().into();
+                    debug!(parent, name = ?name, service = %service, "lookup: creating service directory.");
+                    InodeData::ServiceDir { parent_inode: parent, service, children: BTreeMap::new() }
                 }
-            }
-            Some(InodeData::ServiceDir { service, .. }) => {
-                let service = Arc::clone(service);
-                let source: Arc<str> = name.to_string_lossy().into_owned().into();
-                debug!(parent, name = ?name, service = %service, source = %source, "lookup: creating source directory.");
-                InodeData::SourceDir {
-                    service,
-                    source,
-                    children: HashMap::new(),
+                InodeData::ServiceDir { service, .. } => {
+                    let service = Arc::clone(service);
+                    let source: Arc<str> = name.to_string_lossy().into_owned().into();
+                    debug!(parent, name = ?name, service = %service, source = %source, "lookup: creating source directory.");
+                    InodeData::SourceDir { parent_inode: parent, service, source, children: BTreeMap::new() }
                 }
-            }
-            Some(InodeData::SourceDir { service, source, .. }) => {
-                let service = Arc::clone(service);
-                let source = Arc::clone(source);
-                debug!(parent, name = ?name, service = %service, source = %source, "lookup: creating log file inode.");
-                InodeData::LogFile { service, source }
-            }
-            // Files can't be parents; deeper nesting maps to the same SourceDir log file.
-            Some(InodeData::LogFile { .. }) | None => {
-                trace!(parent, name = ?name, "lookup: parent is a file or unknown inode, returning ENOTDIR.");
-                return Err(libc::ENOTDIR.into());
+                InodeData::SourceDir { service, source, .. } => {
+                    let service = Arc::clone(service);
+                    let source = Arc::clone(source);
+                    debug!(parent, name = ?name, service = %service, source = %source, "lookup: creating log file inode.");
+                    InodeData::LogFile { parent_inode: parent, service, source }
+                }
+                InodeData::LogFile { .. } => {
+                    trace!(parent, name = ?name, "lookup: parent is a file, returning ENOTDIR.");
+                    return Err(libc::ENOTDIR.into());
+                }
             }
         };
 
@@ -444,40 +622,22 @@ impl Filesystem for LogFuseFs {
         trace!(parent, name = ?name, inode = new_ino, "lookup: assigned new inode.");
         let attr = new_inode_data.file_attr(new_ino);
 
-        // Register the child in the parent's children map.
-        if let Some(parent_data) = inodes.get_mut(&parent) {
-            if let Some(children) = parent_data.children_mut() {
-                children.insert(name.to_owned(), new_ino);
-            }
+        // Insert into outer table, then register in parent.
+        self.inodes.write().await.insert(new_ino, Arc::new(RwLock::new(new_inode_data)));
+        if let Some(children) = parent_arc.write().await.children_mut() {
+            children.insert(name.to_owned(), new_ino);
         }
 
-        inodes.insert(new_ino, new_inode_data);
-
-        Ok(ReplyEntry {
-            ttl: ATTR_TTL,
-            attr,
-            generation: 0,
-        })
+        Ok(ReplyEntry { ttl: ATTR_TTL, attr, generation: 0 })
     }
 
     // ── getattr ──────────────────────────────────────────────────────────────
     //
     // stat(). Return attributes for any known inode, ENOENT otherwise.
     async fn getattr(&self, _req: Request, inode: u64, _fh: Option<u64>, _flags: u32) -> fuse3::Result<ReplyAttr> {
-        let inodes = self.inodes.read().await;
-        match inodes.get(&inode) {
-            Some(data) => {
-                trace!(inode, kind = ?data.file_type(), "getattr: returning attributes.");
-                Ok(ReplyAttr {
-                    ttl: ATTR_TTL,
-                    attr: data.file_attr(inode),
-                })
-            }
-            None => {
-                trace!(inode, "getattr: inode not found.");
-                Err(libc::ENOENT.into())
-            }
-        }
+        let data = self.get_inode(inode).await?.read_owned().await;
+        trace!(inode, kind = ?data.file_type(), "getattr: returning attributes.");
+        Ok(ReplyAttr { ttl: ATTR_TTL, attr: data.file_attr(inode) })
     }
 
     // ── mkdir ────────────────────────────────────────────────────────────────
@@ -499,9 +659,9 @@ impl Filesystem for LogFuseFs {
         let entry = self.lookup(req, parent, name).await?;
 
         let (service, source) = {
-            let inodes = self.inodes.read().await;
-            match inodes.get(&entry.attr.ino) {
-                Some(InodeData::LogFile { service, source }) => (Arc::clone(service), Arc::clone(source)),
+            let data = self.get_inode(entry.attr.ino).await?.read_owned().await;
+            match &*data {
+                InodeData::LogFile { service, source, .. } => (Arc::clone(service), Arc::clone(source)),
                 _ => return Err(libc::EISDIR.into()),
             }
         };
@@ -510,13 +670,7 @@ impl Filesystem for LogFuseFs {
         debug!(inode = entry.attr.ino, fh, service = %service, source = %source, name = ?name, "create: opened new log file handle.");
         self.handles.write().await.insert(fh, OpenHandle::new(service, source));
 
-        Ok(ReplyCreated {
-            ttl: entry.ttl,
-            attr: entry.attr,
-            generation: entry.generation,
-            fh,
-            flags: 0,
-        })
+        Ok(ReplyCreated { ttl: entry.ttl, attr: entry.attr, generation: entry.generation, fh, flags: 0 })
     }
 
     // ── open ─────────────────────────────────────────────────────────────────
@@ -525,11 +679,10 @@ impl Filesystem for LogFuseFs {
     // whether there are other openers — each file handle is independent.
     async fn open(&self, _req: Request, inode: u64, _flags: u32) -> fuse3::Result<ReplyOpen> {
         let (service, source) = {
-            let inodes = self.inodes.read().await;
-            match inodes.get(&inode) {
-                Some(InodeData::LogFile { service, source }) => (Arc::clone(service), Arc::clone(source)),
-                Some(_) => return Err(libc::EISDIR.into()),
-                None => return Err(libc::ENOENT.into()),
+            let data = self.get_inode(inode).await?.read_owned().await;
+            match &*data {
+                InodeData::LogFile { service, source, .. } => (Arc::clone(service), Arc::clone(source)),
+                _ => return Err(libc::EISDIR.into()),
             }
         };
 
@@ -573,9 +726,29 @@ impl Filesystem for LogFuseFs {
 
         self.drain_lines(&service, &source, &mut buf).await;
 
+        // If there's still no newline but the buffer is huge, force-flush it as
+        // an oversized line rather than buffering indefinitely.
+        if buf.len() > MAX_LINE_BUFFER {
+            warn!(fh, service = %service, source = %source, bytes = buf.len(),
+                "write: line buffer exceeded {MAX_LINE_BUFFER} bytes, flushing as oversized line.");
+            self.flush_partial(&service, &source, &mut buf).await;
+        }
+
         // Put the remaining (partial-line) bytes back.
+        // If the handle was removed while we were draining (e.g. concurrent release),
+        // flush any remaining partial bytes rather than silently discarding them.
         let remaining = buf.len();
-        self.handles.write().await.get_mut(&fh).map(|h| h.line_buffer = buf);
+        let mut handles = self.handles.write().await;
+        match handles.get_mut(&fh) {
+            Some(h) => h.line_buffer = buf,
+            None if !buf.is_empty() => {
+                drop(handles);
+                debug!(fh, service = %service, source = %source, partial_bytes = remaining,
+                    "write: handle removed during drain, flushing remaining bytes.");
+                self.flush_partial(&service, &source, &mut buf).await;
+            }
+            None => {}
+        }
         trace!(fh, remaining_bytes = remaining, "write: done, buffered partial line bytes.");
 
         Ok(ReplyWrite {
@@ -649,55 +822,55 @@ impl Filesystem for LogFuseFs {
     async fn readdir<'a>(
         &'a self, _req: Request, inode: u64, _fh: u64, offset: i64,
     ) -> fuse3::Result<ReplyDirectory<Self::DirEntryStream<'a>>> {
-        let inodes = self.inodes.read().await;
-        let children = match inodes.get(&inode) {
-            Some(data) => data.children(),
-            None => return Err(libc::ENOENT.into()),
+        let data = self.get_inode(inode).await?.read_owned().await;
+
+        let child_kind = match &*data {
+            InodeData::Root { .. } | InodeData::ServiceDir { .. } => FileType::Directory,
+            InodeData::SourceDir { .. } => FileType::RegularFile,
+            InodeData::LogFile { .. } => return Ok(ReplyDirectory { entries: stream::iter(vec![]) }),
         };
 
-        // The offset is the index into our entry list (after the mandatory . and ..).
-        // The kernel uses it to resume a partial readdir.
         let mut entries: Vec<fuse3::Result<DirectoryEntry>> = Vec::new();
 
-        // Always include . and ..
         if offset == 0 {
-            entries.push(Ok(DirectoryEntry {
-                inode,
-                offset: 1,
-                kind: FileType::Directory,
-                name: OsString::from("."),
-            }));
+            entries.push(Ok(DirectoryEntry { inode, offset: 1, kind: FileType::Directory, name: OsString::from(".") }));
         }
         if offset <= 1 {
             entries.push(Ok(DirectoryEntry {
-                inode: ROOT_INODE, // simplification: .. always points to root
+                inode: data.parent_inode(),
                 offset: 2,
                 kind: FileType::Directory,
                 name: OsString::from(".."),
             }));
         }
 
-        if let Some(children) = children {
+        if let Some(children) = data.children() {
             for (idx, (name, &child_ino)) in children.iter().enumerate() {
-                let entry_offset = (idx + 3) as i64; // 1-indexed, after . and ..
+                let entry_offset = (idx + 3) as i64;
                 if entry_offset <= offset {
                     continue;
                 }
-                let kind = match inodes.get(&child_ino) {
-                    Some(data) => data.file_type(),
-                    None => continue,
-                };
-                entries.push(Ok(DirectoryEntry {
-                    inode: child_ino,
-                    offset: entry_offset,
-                    kind,
-                    name: name.clone(),
-                }));
+                entries.push(Ok(DirectoryEntry { inode: child_ino, offset: entry_offset, kind: child_kind, name: name.clone() }));
             }
         }
 
-        Ok(ReplyDirectory {
-            entries: stream::iter(entries),
+        Ok(ReplyDirectory { entries: stream::iter(entries) })
+    }
+
+    // ── readdirplus ───────────────────────────────────────────────────────────
+    //
+    // Clone the Arc for the target inode (outer table locked briefly, then
+    // released), acquire an OwnedRwLockReadGuard on just that InodeData, and
+    // hand it to ReaddirPlusStream. The outer inode table is free from this
+    // point on — only the one directory inode is locked while the kernel
+    // processes entries.
+    async fn readdirplus<'a>(
+        &'a self, _req: Request, inode: u64, _fh: u64, offset: u64, _lock_owner: u64,
+    ) -> fuse3::Result<ReplyDirectoryPlus<Self::DirEntryPlusStream<'a>>> {
+        let guard = self.get_inode(inode).await?.read_owned().await;
+        trace!(inode, offset, "readdirplus: constructing lazy stream.");
+        Ok(ReplyDirectoryPlus {
+            entries: ReaddirPlusStream { guard, inode_no: inode, offset, pos: 0 },
         })
     }
 
@@ -713,17 +886,11 @@ impl Filesystem for LogFuseFs {
     // the directory listing but writes continue until the last fd is closed.
 
     async fn unlink(&self, _req: Request, parent: u64, name: &OsStr) -> fuse3::Result<()> {
-        let mut inodes = self.inodes.write().await;
-        // Use a chain so the mutable borrow through get_mut is released before
-        // calling inodes.remove — Rust's borrow checker requires this because
-        // parent_data (and children) borrow from inodes.
-        let child_ino = inodes
-            .get_mut(&parent)
-            .and_then(|p| p.children_mut())
-            .and_then(|c| c.remove(name));
+        let parent_arc = self.get_inode(parent).await?;
+        let child_ino = parent_arc.write().await.children_mut().and_then(|c| c.remove(name));
         if let Some(child_ino) = child_ino {
             debug!(parent, name = ?name, inode = child_ino, "unlink: removed log file inode.");
-            inodes.remove(&child_ino);
+            self.inodes.write().await.remove(&child_ino);
         } else {
             trace!(parent, name = ?name, "unlink: file not found, silently succeeding.");
         }
@@ -731,33 +898,28 @@ impl Filesystem for LogFuseFs {
     }
 
     async fn rmdir(&self, _req: Request, parent: u64, name: &OsStr) -> fuse3::Result<()> {
-        let mut inodes = self.inodes.write().await;
-        let child_ino = inodes
-            .get(&parent)
-            .and_then(|p| p.children())
-            .and_then(|c| c.get(name))
-            .copied();
+        let parent_arc = self.get_inode(parent).await?;
 
+        let child_ino = parent_arc.read().await.children().and_then(|c| c.get(name)).copied();
         let Some(child_ino) = child_ino else {
             trace!(parent, name = ?name, "rmdir: directory not found, silently succeeding.");
             return Ok(());
         };
 
         // Refuse if the directory has children (standard Unix semantics).
-        if let Some(data) = inodes.get(&child_ino) {
-            if data.children().map(|c| !c.is_empty()).unwrap_or(false) {
+        {
+            let child_data = self.get_inode(child_ino).await?.read_owned().await;
+            if child_data.children().map(|c| !c.is_empty()).unwrap_or(false) {
                 debug!(parent, name = ?name, inode = child_ino, "rmdir: directory not empty, returning ENOTEMPTY.");
                 return Err(libc::ENOTEMPTY.into());
             }
         }
 
-        if let Some(parent_data) = inodes.get_mut(&parent) {
-            if let Some(children) = parent_data.children_mut() {
-                children.remove(name);
-            }
+        if let Some(children) = parent_arc.write().await.children_mut() {
+            children.remove(name);
         }
         debug!(parent, name = ?name, inode = child_ino, "rmdir: removed directory inode.");
-        inodes.remove(&child_ino);
+        self.inodes.write().await.remove(&child_ino);
         Ok(())
     }
 
